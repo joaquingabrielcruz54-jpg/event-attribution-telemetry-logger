@@ -1,0 +1,517 @@
+--=====================================================================
+--  HIT ATTRIBUTION LOGGER  v2
+--  Generalizes the Alke calibration script to all fightable NPCs.
+--  Correlates animation events with health loss, builds a persistent
+--  animId -> NPC name registry, and highlights the attributed attacker.
+--=====================================================================
+local Players    = game:GetService("Players")
+local WS         = game:GetService("Workspace")
+local LP         = Players.LocalPlayer
+local PG         = LP:WaitForChild("PlayerGui")
+
+--=====================================================================
+-- CONFIG
+--=====================================================================
+local CFG = {
+    WATCH_CONTAINERS = {
+        "FightableNPCS",   -- enemies
+        "OtherHumanoids",  -- generic humanoids (summons, misc)
+        -- "pCharacters",  -- uncomment to also watch OTHER players
+    },
+    HIT_WINDOW         = 2.0,   -- seconds of anim history to consider
+    PREF_MAX_DIST      = 60,    -- studs, for scoring
+    HIGHLIGHT_ATTACKER = true,
+    HIGHLIGHT_COLOR    = Color3.fromRGB(255, 60, 60),
+    HIGHLIGHT_DURATION = 3,
+    GUI_HISTORY        = 8,
+    GUI_REGISTRY_MAX   = 100,
+}
+
+--=====================================================================
+-- STATE
+--=====================================================================
+local running       = true
+local watching      = {}      -- [model] = true
+local recentEvents  = {}      -- ring buffer
+local animRegistry  = {}      -- [animId] = {names={},count=,firstSeen=}
+local hitLog        = {}      -- [{t,lostAmount,animId,name,dt,dist,facing,...}]
+local lastHealth    = nil
+local currentHL     = nil
+local lastHitSummary = "—"
+local gui           = {}
+
+--=====================================================================
+-- HELPERS
+--=====================================================================
+local function myRoot()
+    local c = LP.Character
+    return c and c:FindFirstChild("HumanoidRootPart")
+end
+
+local function modelRoot(m)
+    if not m then return nil end
+    if m.PrimaryPart and m.PrimaryPart.Parent == m then return m.PrimaryPart end
+    return m:FindFirstChild("HumanoidRootPart")
+        or m:FindFirstChild("RootPart")
+        or m:FindFirstChild("Torso")
+        or m:FindFirstChild("UpperTorso")
+end
+
+local function distToPlayer(m)
+    local a, b = modelRoot(m), myRoot()
+    if a and b then return (a.Position - b.Position).Magnitude end
+    return math.huge
+end
+
+local function isFacingPlayer(m)
+    local a, b = modelRoot(m), myRoot()
+    if not (a and b) then return false end
+    local v = b.Position - a.Position
+    if v.Magnitude < 0.001 then return true end
+    return a.CFrame.LookVector:Dot(v.Unit) > 0.2
+end
+
+local function fmtDist(x)
+    if type(x) ~= "number" then return "?" end
+    if x == math.huge then return "∞" end
+    return string.format("%.1f", x)
+end
+
+local function getAnimator(m)
+    local base = m:FindFirstChildOfClass("Humanoid") or m:FindFirstChildOfClass("AnimationController")
+    return base and base:FindFirstChildOfClass("Animator")
+end
+
+--=====================================================================
+-- RECORDING
+--=====================================================================
+local function trimEvents(now)
+    local cutoff = now - math.max(CFG.HIT_WINDOW * 2, 3)
+    while #recentEvents > 0 and recentEvents[1].t < cutoff do
+        table.remove(recentEvents, 1)
+    end
+end
+
+local function recordAnimEvent(animId, model)
+    if not running then return end
+    local now = os.clock()
+    local evt = {
+        t      = now,
+        animId = animId,
+        model  = model,
+        name   = model and model.Name or "?",
+        dist   = model and distToPlayer(model) or math.huge,
+        facing = model and isFacingPlayer(model) or false,
+    }
+    table.insert(recentEvents, evt)
+    trimEvents(now)
+
+    local reg = animRegistry[animId]
+    if not reg then
+        reg = { names = {}, count = 0, firstSeen = now }
+        animRegistry[animId] = reg
+    end
+    reg.count = reg.count + 1
+    if model then
+        reg.names[model.Name] = (reg.names[model.Name] or 0) + 1
+    end
+
+    if gui.refreshRegistry then gui.refreshRegistry() end
+end
+
+--=====================================================================
+-- WATCHING MODELS
+--=====================================================================
+local function watchModel(m)
+    if not m or watching[m] then return end
+    watching[m] = true
+
+    local function bind()
+        local animator = getAnimator(m)
+        if not animator then return end
+        if animator:GetAttribute("HitLoggerBound") then return end
+        animator:SetAttribute("HitLoggerBound", true)
+
+        animator.AnimationPlayed:Connect(function(track)
+            local id = track.Animation and track.Animation.AnimationId:match("%d+")
+            if id then recordAnimEvent(id, m) end
+        end)
+
+        for _, track in ipairs(animator:GetPlayingAnimationTracks()) do
+            local id = track.Animation and track.Animation.AnimationId:match("%d+")
+            if id then recordAnimEvent(id, m) end
+        end
+    end
+
+    bind()
+    m.DescendantAdded:Connect(function(d)
+        if d:IsA("Animator") or d:IsA("Humanoid") or d:IsA("AnimationController") then
+            bind()
+        end
+    end)
+end
+
+local function watchContainer(c)
+    if not c then return end
+    for _, child in ipairs(c:GetChildren()) do
+        if child:IsA("Model") then watchModel(child) end
+    end
+    c.ChildAdded:Connect(function(child)
+        if child:IsA("Model") then watchModel(child) end
+    end)
+end
+
+--=====================================================================
+-- DAMAGE ATTRIBUTION
+--=====================================================================
+local function scoreCandidate(evt, dt)
+    local s = dt * 10
+    s = s + math.min(evt.dist, CFG.PREF_MAX_DIST) * 0.15
+    if evt.facing then s = s - 3 end
+    return s
+end
+
+local function attributeDamage(lost)
+    local now = os.clock()
+    local cands = {}
+    for _, evt in ipairs(recentEvents) do
+        local dt = now - evt.t
+        if dt >= 0 and dt <= CFG.HIT_WINDOW then
+            table.insert(cands, { evt = evt, dt = dt, score = scoreCandidate(evt, dt) })
+        end
+    end
+    table.sort(cands, function(a, b) return a.score < b.score end)
+
+    local entry = { t = now, lostAmount = lost, candidates = cands }
+
+    if #cands > 0 then
+        local best = cands[1]
+        local e = best.evt
+        entry.animId, entry.name = e.animId, e.name
+        entry.dt, entry.dist, entry.facing = best.dt, e.dist, e.facing
+        entry.animModel = e.model
+
+        lastHitSummary = string.format("%s | #%s | dt=%.2fs | d=%s",
+            e.name, e.animId, best.dt, fmtDist(e.dist))
+
+        print(string.format(
+            "[HIT] -%.1f  who=%s  anim=#%s  dt=%.3fs  dist=%s  facing=%s  cands=%d",
+            lost, e.name, e.animId, best.dt, fmtDist(e.dist), tostring(e.facing), #cands))
+        for i = 2, math.min(#cands, 4) do
+            local c = cands[i]
+            print(string.format("      ↳ alt[%d]: %s #%s dt=%.3fs d=%s",
+                i - 1, c.evt.name, c.evt.animId, c.dt, fmtDist(c.evt.dist)))
+        end
+
+        if CFG.HIGHLIGHT_ATTACKER and e.model and e.model.Parent then
+            pcall(function()
+                if currentHL then currentHL:Destroy() end
+                local h = Instance.new("Highlight")
+                h.Name = "HitLoggerHighlight"
+                h.FillColor = CFG.HIGHLIGHT_COLOR
+                h.OutlineColor = Color3.new(1, 1, 1)
+                h.FillTransparency = 0.55
+                h.OutlineTransparency = 0
+                h.DepthMode = Enum.HighlightDepthMode.AlwaysOnTop
+                h.Adornee = e.model
+                h.Parent = e.model
+                currentHL = h
+                task.delay(CFG.HIGHLIGHT_DURATION, function()
+                    if h and h.Parent then h:Destroy() end
+                    if currentHL == h then currentHL = nil end
+                end)
+            end)
+        end
+    else
+        lastHitSummary = string.format("UNKNOWN | -%.1f | no anim in %.1fs", lost, CFG.HIT_WINDOW)
+        print(string.format("[HIT] -%.1f  who=UNKNOWN  (no animation in %.1fs window)",
+            lost, CFG.HIT_WINDOW))
+    end
+
+    table.insert(hitLog, entry)
+    if #hitLog > 500 then table.remove(hitLog, 1) end
+    if gui.refreshHits then gui.refreshHits() end
+end
+
+local function watchMyHealth()
+    local hum = LP.Character and LP.Character:FindFirstChildOfClass("Humanoid")
+    if not hum then return end
+    lastHealth = hum.Health
+    hum.HealthChanged:Connect(function(newH)
+        if not hum.Parent then return end
+        if not running then lastHealth = newH; return end
+        if newH < lastHealth then
+            attributeDamage(lastHealth - newH)
+        end
+        lastHealth = newH
+    end)
+end
+
+--=====================================================================
+-- GUI
+--=====================================================================
+do
+    local old = PG:FindFirstChild("HitAttributionLogger")
+    if old then old:Destroy() end
+
+    local screen = Instance.new("ScreenGui")
+    screen.Name = "HitAttributionLogger"
+    screen.ResetOnSpawn = false
+    screen.IgnoreGuiInset = true
+    screen.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
+    screen.DisplayOrder = 999
+    screen.Parent = PG
+
+    local frame = Instance.new("Frame")
+    frame.Size = UDim2.new(0, 400, 0, 360)
+    frame.Position = UDim2.new(0, 20, 0, 80)
+    frame.BackgroundColor3 = Color3.fromRGB(20, 20, 28)
+    frame.BorderSizePixel = 0
+    frame.Active = true
+    frame.Draggable = true
+    frame.Parent = screen
+
+    local c1 = Instance.new("UICorner", frame); c1.CornerRadius = UDim.new(0, 8)
+    local stroke = Instance.new("UIStroke", frame)
+    stroke.Color = Color3.fromRGB(60, 60, 80); stroke.Thickness = 1
+
+    local title = Instance.new("TextLabel", frame)
+    title.Size = UDim2.new(1, 0, 0, 26)
+    title.BackgroundColor3 = Color3.fromRGB(30, 30, 42)
+    title.BorderSizePixel = 0
+    title.Font = Enum.Font.GothamBold
+    title.TextSize = 13
+    title.TextColor3 = Color3.fromRGB(220, 220, 240)
+    title.TextXAlignment = Enum.TextXAlignment.Left
+    title.Text = "  🎯 HIT LOGGER"
+    Instance.new("UICorner", title).CornerRadius = UDim.new(0, 8)
+
+    local led = Instance.new("Frame", title)
+    led.Size = UDim2.new(0, 8, 0, 8)
+    led.Position = UDim2.new(1, -72, 0.5, -4)
+    led.BackgroundColor3 = Color3.fromRGB(80, 255, 100)
+    led.BorderSizePixel = 0
+    Instance.new("UICorner", led).CornerRadius = UDim.new(1, 0)
+
+    local statusLabel = Instance.new("TextLabel", title)
+    statusLabel.Size = UDim2.new(0, 60, 1, 0)
+    statusLabel.Position = UDim2.new(1, -62, 0, 0)
+    statusLabel.BackgroundTransparency = 1
+    statusLabel.Font = Enum.Font.GothamBold
+    statusLabel.TextSize = 11
+    statusLabel.TextColor3 = Color3.fromRGB(180, 180, 200)
+    statusLabel.Text = "ACTIVE"
+    statusLabel.TextXAlignment = Enum.TextXAlignment.Right
+
+    local lastHit = Instance.new("TextLabel", frame)
+    lastHit.Name = "LastHit"
+    lastHit.Size = UDim2.new(1, -16, 0, 22)
+    lastHit.Position = UDim2.new(0, 8, 0, 32)
+    lastHit.BackgroundColor3 = Color3.fromRGB(35, 35, 48)
+    lastHit.BorderSizePixel = 0
+    lastHit.Font = Enum.Font.Code
+    lastHit.TextSize = 12
+    lastHit.TextColor3 = Color3.fromRGB(255, 200, 120)
+    lastHit.TextXAlignment = Enum.TextXAlignment.Left
+    lastHit.Text = "  last: —"
+    Instance.new("UICorner", lastHit).CornerRadius = UDim.new(0, 4)
+
+    local function sectionLabel(text, y)
+        local l = Instance.new("TextLabel", frame)
+        l.Size = UDim2.new(1, -16, 0, 16)
+        l.Position = UDim2.new(0, 8, 0, y)
+        l.BackgroundTransparency = 1
+        l.Font = Enum.Font.GothamBold
+        l.TextSize = 11
+        l.TextColor3 = Color3.fromRGB(150, 150, 180)
+        l.TextXAlignment = Enum.TextXAlignment.Left
+        l.Text = text
+        return l
+    end
+
+    local function scrollingFrame(y, h)
+        local s = Instance.new("ScrollingFrame", frame)
+        s.Size = UDim2.new(1, -16, 0, h)
+        s.Position = UDim2.new(0, 8, 0, y)
+        s.BackgroundColor3 = Color3.fromRGB(15, 15, 20)
+        s.BorderSizePixel = 0
+        s.ScrollBarThickness = 4
+        s.CanvasSize = UDim2.new(0, 0, 0, 0)
+        Instance.new("UICorner", s).CornerRadius = UDim.new(0, 4)
+        local ll = Instance.new("UIListLayout", s)
+        ll.Padding = UDim.new(0, 2); ll.SortOrder = Enum.SortOrder.LayoutOrder
+        return s
+    end
+
+    sectionLabel("RECENT HITS", 60)
+    local hitsScroll = scrollingFrame(78, 100)
+    sectionLabel("ANIMATION REGISTRY  (ID → NPC)", 184)
+    local regScroll = scrollingFrame(202, 108)
+
+    local btnRow = Instance.new("Frame", frame)
+    btnRow.Size = UDim2.new(1, -16, 0, 26)
+    btnRow.Position = UDim2.new(0, 8, 1, -34)
+    btnRow.BackgroundTransparency = 1
+
+    local function mkBtn(text, x, w, color)
+        local b = Instance.new("TextButton", btnRow)
+        b.Size = UDim2.new(0, w, 1, 0)
+        b.Position = UDim2.new(0, x, 0, 0)
+        b.BackgroundColor3 = color or Color3.fromRGB(45, 45, 60)
+        b.BorderSizePixel = 0
+        b.Font = Enum.Font.GothamBold
+        b.TextSize = 11
+        b.TextColor3 = Color3.fromRGB(220, 220, 240)
+        b.Text = text
+        Instance.new("UICorner", b).CornerRadius = UDim.new(0, 4)
+        return b
+    end
+
+    local pauseBtn = mkBtn("PAUSE", 0, 90, Color3.fromRGB(55, 55, 80))
+    local copyBtn  = mkBtn("COPY LOG", 96, 110, Color3.fromRGB(45, 90, 60))
+    local clearBtn = mkBtn("CLEAR", 212, 80, Color3.fromRGB(90, 45, 45))
+
+    -- behaviors
+    pauseBtn.MouseButton1Click:Connect(function()
+        running = not running
+        if running then
+            pauseBtn.Text = "PAUSE"
+            statusLabel.Text = "ACTIVE"
+            led.BackgroundColor3 = Color3.fromRGB(80, 255, 100)
+        else
+            pauseBtn.Text = "RESUME"
+            statusLabel.Text = "PAUSED"
+            led.BackgroundColor3 = Color3.fromRGB(255, 180, 60)
+        end
+    end)
+
+    local function mkRow(text, color, parent)
+        local l = Instance.new("TextLabel", parent)
+        l.Size = UDim2.new(1, -4, 0, 18)
+        l.BackgroundTransparency = 1
+        l.Font = Enum.Font.Code
+        l.TextSize = 11
+        l.TextColor3 = color or Color3.fromRGB(200, 200, 220)
+        l.TextXAlignment = Enum.TextXAlignment.Left
+        l.TextTruncate = Enum.TextTruncate.AtEnd
+        l.Text = text
+        return l
+    end
+
+    function gui.refreshHits()
+        for _, c in ipairs(hitsScroll:GetChildren()) do
+            if c:IsA("TextLabel") then c:Destroy() end
+        end
+        local shown = math.min(#hitLog, CFG.GUI_HISTORY)
+        local start = #hitLog - shown + 1
+        for i = #hitLog, start, -1 do
+            local e = hitLog[i]
+            local age = os.clock() - e.t
+            local txt
+            if e.animId then
+                txt = string.format("%5.1fs  %s  #%s  -%d  dt=%.2f",
+                    age, e.name, e.animId, math.floor(e.lostAmount), e.dt or 0)
+            else
+                txt = string.format("%5.1fs  UNKNOWN  -%d", age, math.floor(e.lostAmount))
+            end
+            local row = mkRow(txt,
+                e.animId and Color3.fromRGB(255, 200, 120) or Color3.fromRGB(180, 180, 180),
+                hitsScroll)
+            row.LayoutOrder = -i
+        end
+        hitsScroll.CanvasSize = UDim2.new(0, 0, 0, shown * 20)
+    end
+
+    function gui.refreshRegistry()
+        for _, c in ipairs(regScroll:GetChildren()) do
+            if c:IsA("TextLabel") then c:Destroy() end
+        end
+        local entries = {}
+        for id, reg in pairs(animRegistry) do
+            local top, n = "?", 0
+            for name, count in pairs(reg.names) do
+                if count > n then top, n = name, count end
+            end
+            table.insert(entries, { id = id, name = top, count = reg.count })
+        end
+        table.sort(entries, function(a, b) return a.count > b.count end)
+        local shown = math.min(#entries, CFG.GUI_REGISTRY_MAX)
+        for i = 1, shown do
+            local e = entries[i]
+            local row = mkRow(string.format("#%s  →  %s  (%dx)", e.id, e.name, e.count),
+                Color3.fromRGB(180, 220, 255), regScroll)
+            row.LayoutOrder = i
+        end
+        regScroll.CanvasSize = UDim2.new(0, 0, 0, shown * 20)
+    end
+
+    function gui.updateLastHit()
+        lastHit.Text = "  last: " .. lastHitSummary
+    end
+
+    copyBtn.MouseButton1Click:Connect(function()
+        local lines = { "=== HIT LOG ===" }
+        for _, e in ipairs(hitLog) do
+            if e.animId then
+                table.insert(lines, string.format("%s  #%s  -%d  dt=%.3f  dist=%s",
+                    e.name, e.animId, math.floor(e.lostAmount), e.dt or 0,
+                    fmtDist(e.dist or math.huge)))
+            else
+                table.insert(lines, string.format("UNKNOWN  -%d", math.floor(e.lostAmount)))
+            end
+        end
+        table.insert(lines, "")
+        table.insert(lines, "=== ANIM REGISTRY ===")
+        for id, reg in pairs(animRegistry) do
+            local names = {}
+            for n, c in pairs(reg.names) do
+                table.insert(names, string.format("%s(%dx)", n, c))
+            end
+            table.insert(lines, string.format("#%s  →  %s", id, table.concat(names, ", ")))
+        end
+        local payload = table.concat(lines, "\n")
+        local ok = pcall(function() setclipboard(payload) end)
+        copyBtn.Text = ok and "COPIED!" or "PRINTED"
+        if not ok then print(payload) end
+        task.delay(1, function() copyBtn.Text = "COPY LOG" end)
+    end)
+
+    clearBtn.MouseButton1Click:Connect(function()
+        hitLog, animRegistry, recentEvents = {}, {}, {}
+        lastHitSummary = "—"
+        gui.refreshHits(); gui.refreshRegistry(); gui.updateLastHit()
+    end)
+
+    task.spawn(function()
+        while screen.Parent do
+            task.wait(0.5)
+            if gui.refreshHits then gui.refreshHits() end
+            if gui.updateLastHit then gui.updateLastHit() end
+        end
+    end)
+end
+
+--=====================================================================
+-- LIFECYCLE
+--=====================================================================
+local function onCharacter(char)
+    lastHealth = nil
+    local hum = char:WaitForChild("Humanoid", 5)
+    if hum then
+        lastHealth = hum.Health
+        watchMyHealth()
+    end
+end
+
+LP.CharacterAdded:Connect(onCharacter)
+if LP.Character then onCharacter(LP.Character) end
+
+for _, name in ipairs(CFG.WATCH_CONTAINERS) do
+    local c = WS:WaitForChild(name, 10)
+    if c then
+        watchContainer(c)
+        print("[HitLogger] watching:", c:GetFullName())
+    end
+end
+
+print("[HitLogger] ready — GUI 'HitAttributionLogger' active. Let any NPC hit you.")
